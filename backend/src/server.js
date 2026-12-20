@@ -31,16 +31,45 @@ function validate(chart) {
 async function geminiAudio(file, mime, prompt, opponentFile, memory) {
   const key = process.env.GEMINI_API_KEY;
   if (!key) throw new Error("GEMINI_API_KEY is not configured in Render.");
-  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-  const response = await fetch("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + key, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ contents: [{ parts: [{ text: prompt + "\\nShared charting memory: " + JSON.stringify(memory || []) }, { inline_data: { mime_type: mime, data: file.toString("base64") } }, ...(opponentFile ? [{ text: "Opponent vocal track:" }, { inline_data: { mime_type: opponentFile.mimetype || "audio/mpeg", data: opponentFile.buffer.toString("base64") } }] : [])] }], generationConfig: { temperature: 0.25, responseMimeType: "application/json" } }),
+  const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+  const opponentSize = opponentFile?.buffer?.length || 0;
+  if (file.length + opponentSize > 14 * 1024 * 1024) {
+    throw new Error("Combined audio size exceeds 14 MiB. Choose smaller audio files for Gemini Interactions.");
+  }
+  const sharedMemory = Array.isArray(memory) ? memory.slice(-40) : [];
+  const input = [
+    { type: "text", text: prompt + "\\nShared charting memory: " + JSON.stringify(sharedMemory) },
+    { type: "audio", data: file.toString("base64"), mime_type: mime || "audio/mpeg" },
+    ...(opponentFile ? [
+      { type: "text", text: "Opponent vocal track:" },
+      { type: "audio", data: opponentFile.buffer.toString("base64"), mime_type: opponentFile.mimetype || "audio/mpeg" }
+    ] : [])
+  ];
+  const response = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": key,
+      "Api-Revision": "2026-05-20"
+    },
+    body: JSON.stringify({
+      model,
+      input,
+      store: false,
+      response_format: { type: "text", mime_type: "application/json" },
+      generation_config: { temperature: 0.25 }
+    }),
     signal: AbortSignal.timeout(180000)
   });
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error?.message || "Gemini request failed (" + response.status + ").");
-  const output = data.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("");
-  if (!output) throw new Error("Gemini returned an empty chart.");
+  if (!response.ok) throw new Error(data.error?.message || "Gemini Interactions request failed (" + response.status + ").");
+  const output = data.output_text || (data.steps || [])
+    .filter(step => step.type === "model_output")
+    .flatMap(step => step.content || [])
+    .filter(content => content.type === "text")
+    .map(content => content.text || "")
+    .join("");
+  if (!output) throw new Error("Gemini Interactions returned an empty chart.");
   return parseJson(output);
 }
 async function reviewWithOpenAI(chart, songName, bpm, memory) {
