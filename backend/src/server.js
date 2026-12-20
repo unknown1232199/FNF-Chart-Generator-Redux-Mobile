@@ -28,49 +28,129 @@ function validate(chart) {
   }
   return chart;
 }
+class ProviderError extends Error {
+  constructor(provider, status, message) {
+    super(message);
+    this.name = "ProviderError";
+    this.provider = provider;
+    this.status = status;
+  }
+}
+async function readProviderError(response, provider) {
+  let data = {};
+  try { data = await response.json(); } catch { /* Keep the HTTP status if the provider body is not JSON. */ }
+  const message = data.error?.message || data.message || provider + " request failed (" + response.status + ").";
+  return new ProviderError(provider, response.status, String(message).slice(0, 600));
+}
+function isRetryable(error) {
+  return !error.status || [429, 500, 502, 503, 504].includes(error.status) || (error.provider === "gemini" && error.status === 413);
+}
+async function waitBeforeRetry(response) {
+  const header = response?.headers?.get("retry-after");
+  const seconds = header && Number.isFinite(Number(header)) ? Number(header) : 1;
+  await new Promise(resolve => setTimeout(resolve, Math.min(Math.max(seconds, 1), 3) * 1000));
+}
 async function geminiAudio(file, mime, prompt, opponentFile, memory) {
   const key = process.env.GEMINI_API_KEY;
-  if (!key) throw new Error("GEMINI_API_KEY is not configured in Render.");
+  if (!key) throw new ProviderError("gemini", null, "GEMINI_API_KEY is not configured in Render.");
   const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
   const opponentSize = opponentFile?.buffer?.length || 0;
   if (file.length + opponentSize > 14 * 1024 * 1024) {
-    throw new Error("Combined audio size exceeds 14 MiB. Choose smaller audio files for Gemini Interactions.");
+    throw new ProviderError("gemini", 413, "Combined audio size exceeds 14 MiB. Choose smaller audio files for Gemini Interactions.");
   }
   const sharedMemory = Array.isArray(memory) ? memory.slice(-40) : [];
   const input = [
-    { type: "text", text: prompt + "\\nShared charting memory: " + JSON.stringify(sharedMemory) },
+    { type: "text", text: prompt + "\nShared charting memory: " + JSON.stringify(sharedMemory) },
     { type: "audio", data: file.toString("base64"), mime_type: mime || "audio/mpeg" },
     ...(opponentFile ? [
       { type: "text", text: "Opponent vocal track:" },
       { type: "audio", data: opponentFile.buffer.toString("base64"), mime_type: opponentFile.mimetype || "audio/mpeg" }
     ] : [])
   ];
-  const response = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": key,
-      "Api-Revision": "2026-05-20"
-    },
-    body: JSON.stringify({
-      model,
-      input,
-      store: false,
-      response_format: { type: "text", mime_type: "application/json" },
-      generation_config: { temperature: 0.25 }
-    }),
-    signal: AbortSignal.timeout(180000)
-  });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error?.message || "Gemini Interactions request failed (" + response.status + ").");
-  const output = data.output_text || (data.steps || [])
-    .filter(step => step.type === "model_output")
-    .flatMap(step => step.content || [])
-    .filter(content => content.type === "text")
-    .map(content => content.text || "")
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key, "Api-Revision": "2026-05-20" },
+      body: JSON.stringify({ model, input, store: false, response_format: { type: "text", mime_type: "application/json" }, generation_config: { temperature: 0.25 } }),
+      signal: AbortSignal.timeout(150000)
+    });
+    if (!response.ok) {
+      const error = await readProviderError(response, "Gemini");
+      if (attempt === 0 && isRetryable(error)) { await waitBeforeRetry(response); continue; }
+      throw error;
+    }
+    const data = await response.json();
+    const output = data.output_text || (data.steps || [])
+      .filter(step => step.type === "model_output")
+      .flatMap(step => step.content || [])
+      .filter(content => content.type === "text")
+      .map(content => content.text || "")
+      .join("");
+    if (!output) throw new ProviderError("gemini", null, "Gemini Interactions returned an empty chart.");
+    try { return parseJson(output); }
+    catch (error) { throw new ProviderError("gemini", null, "Gemini returned invalid chart JSON: " + error.message); }
+  }
+  throw new ProviderError("gemini", 503, "Gemini is temporarily unavailable.");
+}
+function openAIOutputText(data) {
+  if (typeof data.output_text === "string" && data.output_text.trim()) return data.output_text;
+  return (data.output || []).filter(item => item.type === "message")
+    .flatMap(item => item.content || [])
+    .filter(part => part.type === "output_text" || part.type === "text")
+    .map(part => part.text || "")
     .join("");
-  if (!output) throw new Error("Gemini Interactions returned an empty chart.");
-  return parseJson(output);
+}
+async function openAIAudio(file, mime, prompt, opponentFile, memory) {
+  const key = process.env.OPENAI_API_KEY;
+  if (!key) throw new ProviderError("openai", null, "OPENAI_API_KEY is not configured in Render.");
+  const model = process.env.OPENAI_AUDIO_MODEL || "gpt-6.3-astra";
+  const sharedMemory = Array.isArray(memory) ? memory.slice(-40) : [];
+  const content = [
+    { type: "input_text", text: prompt + "\nShared charting memory: " + JSON.stringify(sharedMemory) + "\nReturn ONLY a complete valid Psych Engine JSON object. Do not use Markdown fences." },
+    { type: "input_audio", audio_url: "data:" + (mime || "audio/mpeg") + ";base64," + file.toString("base64") },
+    ...(opponentFile ? [
+      { type: "input_text", text: "The following is the separate opponent vocal track. Use it only to help distinguish opponent timing." },
+      { type: "input_audio", audio_url: "data:" + (opponentFile.mimetype || "audio/mpeg") + ";base64," + opponentFile.buffer.toString("base64") }
+    ] : [])
+  ];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await fetch("https://api.openai.com/v1/responses", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+      body: JSON.stringify({ model, store: false, input: [{ role: "user", content }] }),
+      signal: AbortSignal.timeout(150000)
+    });
+    if (!response.ok) {
+      const error = await readProviderError(response, "OpenAI");
+      if (attempt === 0 && isRetryable(error)) { await waitBeforeRetry(response); continue; }
+      throw error;
+    }
+    const data = await response.json();
+    const output = openAIOutputText(data);
+    if (!output) throw new ProviderError("openai", null, "OpenAI returned an empty chart.");
+    try { return parseJson(output); }
+    catch (error) { throw new ProviderError("openai", null, "OpenAI returned invalid chart JSON: " + error.message); }
+  }
+  throw new ProviderError("openai", 503, "OpenAI is temporarily unavailable.");
+}
+async function generateChart(audio, opponent, prompt, memory) {
+  let primaryError;
+  try {
+    const chart = validate(await geminiAudio(audio.buffer, audio.mimetype || "audio/mpeg", prompt, opponent, memory));
+    return { chart, provider: "gemini", fallbackUsed: false };
+  } catch (error) {
+    primaryError = error;
+    if (!isRetryable(error)) throw error;
+  }
+  if (!process.env.OPENAI_API_KEY) {
+    throw new Error("Gemini is unavailable (" + primaryError.message + "). OpenAI fallback is not configured: add OPENAI_API_KEY to Render.");
+  }
+  try {
+    const chart = validate(await openAIAudio(audio.buffer, audio.mimetype || "audio/mpeg", prompt, opponent, memory));
+    return { chart, provider: "openai", fallbackUsed: true };
+  } catch (fallbackError) {
+    throw new Error("Gemini failed: " + primaryError.message + " OpenAI fallback failed: " + fallbackError.message);
+  }
 }
 async function reviewWithOpenAI(chart, songName, bpm, memory) {
   const key = process.env.OPENAI_API_KEY;
@@ -93,7 +173,12 @@ async function reviewWithOpenAI(chart, songName, bpm, memory) {
   if (!output) throw new Error("OpenAI returned an empty review.");
   return parseJson(output);
 }
-app.get("/health", (_req, res) => res.json({ status: "ok", service: "fnf-chart-generator-backend", providers: { gemini: !!process.env.GEMINI_API_KEY, openai: !!process.env.OPENAI_API_KEY } }));
+app.get("/health", (_req, res) => res.json({
+  status: "ok",
+  service: "fnf-chart-generator-backend",
+  providers: { gemini: !!process.env.GEMINI_API_KEY, openai: !!process.env.OPENAI_API_KEY },
+  capabilities: { chartGenerationFallback: !!process.env.OPENAI_API_KEY, openAIAudioModel: process.env.OPENAI_AUDIO_MODEL || "gpt-6.3-astra" }
+}));
 app.post("/api/chart/generate", upload.fields([{ name: "playerAudio", maxCount: 1 }, { name: "opponentAudio", maxCount: 1 }]), async (req, res) => {
   try {
     const audio = req.files?.playerAudio?.[0];
@@ -104,8 +189,8 @@ app.post("/api/chart/generate", upload.fields([{ name: "playerAudio", maxCount: 
     const opponent = req.files?.opponentAudio?.[0];
     let memory = [];
     try { memory = JSON.parse(req.body.memory || "[]"); } catch { memory = []; }
-    const chart = validate(await geminiAudio(audio.buffer, audio.mimetype || "audio/mpeg", prompt, opponent, Array.isArray(memory) ? memory.slice(-40) : []));
-    res.json({ chart, lessons: ["Generated Psych Engine sections from audio; verify timing in-game before treating it as ground truth."] });
+    const result = await generateChart(audio, opponent, prompt, Array.isArray(memory) ? memory.slice(-40) : []);
+    res.json({ chart: result.chart, provider: result.provider, fallbackUsed: result.fallbackUsed, lessons: ["Generated Psych Engine sections from audio; verify timing in-game before treating it as ground truth."] });
   } catch (error) { fail(res, 502, error.message || "Generation failed."); }
 });
 app.post("/api/chart/review", async (req, res) => {

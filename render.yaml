@@ -16,3 +16,5 @@ services:
         value: gemini-3.5-flash-lite
       - key: OPENAI_MODEL
         value: gpt-4.1
+      - key: OPENAI_AUDIO_MODEL
+        value: gpt-6.3-astra
