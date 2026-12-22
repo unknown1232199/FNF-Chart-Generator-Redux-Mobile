@@ -19,11 +19,25 @@ function parseJson(value) {
 function validate(chart) {
   const song = chart?.song && typeof chart.song === "object" ? chart.song : chart;
   if (!song || !Array.isArray(song.notes) || !song.notes.length) throw new Error("Missing Psych Engine song.notes sections.");
+  if (typeof song.format !== "string" || !song.format.startsWith("psych_v1")) {
+    throw new Error('Psych Engine 1.0.4 charts must declare format: "psych_v1".');
+  }
+  if (!Number.isFinite(Number(song.bpm)) || Number(song.bpm) <= 0) throw new Error("Song BPM must be a positive number.");
+  if (!Array.isArray(song.events)) throw new Error("Psych Engine 1.0.4 charts need an events array (use [] when there are no events).");
   for (const section of song.notes) {
     if (!Array.isArray(section?.sectionNotes)) throw new Error("Every section needs sectionNotes.");
+    if (!Number.isFinite(Number(section.sectionBeats)) || Number(section.sectionBeats) <= 0) {
+      throw new Error("Every section needs a positive sectionBeats value; Psych v1 does not use lengthInSteps.");
+    }
+    if (typeof section.mustHitSection !== "boolean") throw new Error("Every section needs a boolean mustHitSection value.");
+    if (section.changeBPM === true && (!Number.isFinite(Number(section.bpm)) || Number(section.bpm) <= 0)) {
+      throw new Error("A section with changeBPM enabled needs a positive bpm value.");
+    }
     for (const note of section.sectionNotes) {
       if (!Array.isArray(note) || note.length < 3 || !note.slice(0, 3).every(v => Number.isFinite(Number(v)))) throw new Error("Invalid note tuple; expected [time, lane, sustain].");
-      if (+note[1] < 0 || +note[1] > 7 || +note[2] < 0) throw new Error("Invalid note lane or sustain.");
+      if (!Number.isInteger(Number(note[1])) || +note[1] < 0 || +note[1] > 7 || +note[2] < 0) {
+        throw new Error("Invalid Psych v1 note lane or sustain; lanes must be integers from 0 to 7.");
+      }
     }
   }
   return chart;
@@ -189,7 +203,7 @@ app.post("/api/chart/generate", upload.fields([{ name: "playerAudio", maxCount: 
     if (!audio) return fail(res, 400, "Select a player audio file first.");
     const bpm = Number(req.body.bpm), speed = Number(req.body.speed || 2.6);
     if (!Number.isFinite(bpm) || bpm < 30 || bpm > 400) return fail(res, 400, "BPM must be between 30 and 400.");
-    const prompt = "Create a playable Friday Night Funkin' chart for Psych Engine only. Song: " + String(req.body.songName || "Untitled").slice(0, 100) + ". BPM: " + bpm + ". Scroll speed: " + speed + ". Analyze the audio rhythm, onsets and phrase structure. Use 4K lanes: player 0-3, opponent 4-7. Return a complete Psych Engine JSON object with top-level song object containing song, notes (sections with sectionNotes tuples [strumTimeMs,lane,sustainLengthMs], mustHitSection, lengthInSteps, bpm, changeBPM, altAnim), bpm, speed, needsVoices, player1, player2, gfVersion, stage and validScore. No V-Slice. Avoid random note spam, preserve rests, use sustains only when audio supports them. An opponent vocal file may be attached as a second track.";
+    const prompt = "Create a playable Friday Night Funkin' chart specifically for Psych Engine 1.0.4. Song: " + String(req.body.songName || "Untitled").slice(0, 100) + ". BPM: " + bpm + ". Scroll speed: " + speed + ". Analyze the audio rhythm, onsets and phrase structure. Return one complete top-level Psych Engine JSON object (not a nested song wrapper) with song as the song-name string and format exactly psych_v1. Include bpm, speed, needsVoices, offset, player1, player2, gfVersion, stage, events (use [] when empty), and notes. Every section must include sectionNotes, sectionBeats (normally 4), and mustHitSection as a boolean; include changeBPM and bpm when the tempo changes, and optional altAnim/gfSection when appropriate. Do not use lengthInSteps: Psych v1 uses sectionBeats. Use 4K lanes with Psych v1 ownership: lanes 0-3 are BF/player and lanes 4-7 are opponent, independent of mustHitSection. Each note is [strumTimeMs, lane, sustainLengthMs]. No V-Slice and no pre-v1 Psych format. Avoid random note spam, preserve rests, use sustains only when audio supports them. An opponent vocal file may be attached as a second track.";
     const opponent = req.files?.opponentAudio?.[0];
     let memory = [];
     try { memory = JSON.parse(req.body.memory || "[]"); } catch { memory = []; }
