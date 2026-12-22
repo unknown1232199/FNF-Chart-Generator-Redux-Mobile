@@ -152,6 +152,10 @@ async function generateChart(audio, opponent, prompt, memory) {
     throw new Error("Gemini failed: " + primaryError.message + " OpenAI fallback failed: " + fallbackError.message);
   }
 }
+function openAIReviewerModel() {
+  const configuredModel = process.env.OPENAI_MODEL;
+  return configuredModel && configuredModel !== "gpt-4.1" ? configuredModel : "gpt-6-luna";
+}
 async function reviewWithOpenAI(chart, songName, bpm, memory) {
   const key = process.env.OPENAI_API_KEY;
   if (!key) throw new Error("OPENAI_API_KEY is not configured in Render.");
@@ -159,9 +163,9 @@ async function reviewWithOpenAI(chart, songName, bpm, memory) {
     method: "POST",
     headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
     body: JSON.stringify({
-      model: process.env.OPENAI_MODEL || "gpt-4.1", temperature: 0.2, response_format: { type: "json_object" },
+      model: openAIReviewerModel(), reasoning_effort: "none", response_format: { type: "json_object" },
       messages: [
-        { role: "system", content: "You are a Psych Engine chart QA specialist, never V-Slice. Return JSON keys correctedChart (complete chart JSON), summary, issues (array), lessons (array). Validate timing, lane range 0..7, sustain lengths, section metadata and BPM consistency. Preserve uncertain musical choices; do not invent notes. If unsure, return the original chart unchanged and explain." },
+        { role: "system", content: "You are a Psych Engine chart QA specialist, never V-Slice. Return JSON keys correctedChart (complete chart JSON), summary, issues (array), lessons (array). Validate timing, lane range 0..7, sustain lengths, section metadata and BPM consistency. Preserve uncertain musical choices; do not invent notes. If unsure, return the original chart unchanged and explain. Return only a complete JSON object." },
         { role: "user", content: JSON.stringify({ songName, bpm, chart, sharedLearningMemory: memory }) }
       ]
     }),
@@ -177,7 +181,7 @@ app.get("/health", (_req, res) => res.json({
   status: "ok",
   service: "fnf-chart-generator-backend",
   providers: { gemini: !!process.env.GEMINI_API_KEY, openai: !!process.env.OPENAI_API_KEY },
-  capabilities: { chartGenerationFallback: !!process.env.OPENAI_API_KEY, openAIAudioModel: process.env.OPENAI_AUDIO_MODEL || "gpt-6.3-astra" }
+  capabilities: { chartGenerationFallback: !!process.env.OPENAI_API_KEY, openAIAudioModel: process.env.OPENAI_AUDIO_MODEL || "gpt-6.3-astra", openAIReviewerModel: openAIReviewerModel() }
 }));
 app.post("/api/chart/generate", upload.fields([{ name: "playerAudio", maxCount: 1 }, { name: "opponentAudio", maxCount: 1 }]), async (req, res) => {
   try {
