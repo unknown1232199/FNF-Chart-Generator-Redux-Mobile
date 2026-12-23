@@ -16,6 +16,15 @@ function parseJson(value) {
   if (first < 0 || last <= first) throw new Error("AI did not return a JSON object.");
   return JSON.parse(text.slice(first, last + 1));
 }
+function normalizeGeneratedChart(chart) {
+  const song = chart?.song && typeof chart.song === "object" ? chart.song : chart;
+  // This endpoint only generates Psych Engine 1.0.4 charts. Repair a missing
+  // declaration, but leave any explicitly incompatible format for validation.
+  if (song && typeof song === "object" && !("format" in song) && Array.isArray(song.notes)) {
+    song.format = "psych_v1";
+  }
+  return chart;
+}
 function validate(chart) {
   const song = chart?.song && typeof chart.song === "object" ? chart.song : chart;
   if (!song || !Array.isArray(song.notes) || !song.notes.length) throw new Error("Missing Psych Engine song.notes sections.");
@@ -57,7 +66,7 @@ async function readProviderError(response, provider) {
   return new ProviderError(provider, response.status, String(message).slice(0, 600));
 }
 function isRetryable(error) {
-  return !error.status || [429, 500, 502, 503, 504].includes(error.status) || (error.provider === "gemini" && error.status === 413);
+  return error instanceof ProviderError && (!error.status || [429, 500, 502, 503, 504].includes(error.status) || (error.provider === "gemini" && error.status === 413));
 }
 async function waitBeforeRetry(response) {
   const header = response?.headers?.get("retry-after");
@@ -150,7 +159,7 @@ async function openAIAudio(file, mime, prompt, opponentFile, memory) {
 async function generateChart(audio, opponent, prompt, memory) {
   let primaryError;
   try {
-    const chart = validate(await geminiAudio(audio.buffer, audio.mimetype || "audio/mpeg", prompt, opponent, memory));
+    const chart = validate(normalizeGeneratedChart(await geminiAudio(audio.buffer, audio.mimetype || "audio/mpeg", prompt, opponent, memory)));
     return { chart, provider: "gemini", fallbackUsed: false };
   } catch (error) {
     primaryError = error;
@@ -160,7 +169,7 @@ async function generateChart(audio, opponent, prompt, memory) {
     throw new Error("Gemini is unavailable (" + primaryError.message + "). OpenAI fallback is not configured: add OPENAI_API_KEY to Render.");
   }
   try {
-    const chart = validate(await openAIAudio(audio.buffer, audio.mimetype || "audio/mpeg", prompt, opponent, memory));
+    const chart = validate(normalizeGeneratedChart(await openAIAudio(audio.buffer, audio.mimetype || "audio/mpeg", prompt, opponent, memory)));
     return { chart, provider: "openai", fallbackUsed: true };
   } catch (fallbackError) {
     throw new Error("Gemini failed: " + primaryError.message + " OpenAI fallback failed: " + fallbackError.message);
