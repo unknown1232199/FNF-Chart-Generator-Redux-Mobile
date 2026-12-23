@@ -37,7 +37,26 @@ jobs:
           gradle-version: 8.9
 
       - name: Build unsigned release APK
-        run: gradle --no-daemon assembleRelease
+        shell: bash
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3; do
+            echo "Gradle build attempt $attempt/3"
+            if gradle --no-daemon assembleRelease > "$RUNNER_TEMP/gradle-build.log" 2>&1; then
+              cat "$RUNNER_TEMP/gradle-build.log"
+              exit 0
+            else
+              status=$?
+              cat "$RUNNER_TEMP/gradle-build.log"
+            fi
+
+            if ! grep -Eqi '429|Too Many Requests' "$RUNNER_TEMP/gradle-build.log" || [ "$attempt" -eq 3 ]; then
+              exit "$status"
+            fi
+
+            echo "Maven Central rate-limited dependency downloads; waiting 30 seconds before retry."
+            sleep 30
+          done
 
       - name: Sign release APK
         env:
